@@ -1,5 +1,3 @@
-// LookHitClient.java — Fabric 1.21.4
-// 瞄准自动攻击 + 好友过滤 + ESP + AutoTotem + CrystalAura
 package lookhit;
 
 import net.fabricmc.api.ClientModInitializer;
@@ -49,7 +47,6 @@ public class LookHitClient implements ClientModInitializer {
         if (autoHit) lookHit();
     }
 
-    // ---------- AUTO TOTEM ----------
     static class AutoTotem {
         static void run() {
             ClientPlayerEntity p = mc.player;
@@ -64,12 +61,10 @@ public class LookHitClient implements ClientModInitializer {
         }
     }
 
-    // ---------- CRYSTAL AURA ----------
     static class CrystalAura {
         static void run() {
             ClientPlayerEntity p = mc.player;
 
-            // 1. если на прошлом тике поставили кристалл — бьём
             if (pendingCrystal != null) {
                 EndCrystalEntity c = mc.world.getEntitiesByClass(EndCrystalEntity.class,
                     new Box(pendingCrystal).expand(1.5), e -> true)
@@ -83,16 +78,139 @@ public class LookHitClient implements ClientModInitializer {
                 return;
             }
 
-            // 2. ищем ближайшего врага
             PlayerEntity target = findTarget(8.0);
             if (target == null) return;
 
-            // 3. позиция под целью
             BlockPos feet = target.getBlockPos();
             BlockPos base = feet.down();
 
-            // 4. если под ногами не обсидиан/бедрок — ставим обсидиан
             var state = mc.world.getBlockState(base);
             boolean isObsidian = state.isOf(net.minecraft.block.Blocks.OBSIDIAN)
                               || state.isOf(net.minecraft.block.Blocks.BEDROCK);
             if (!isObsidian) {
+                if (!state.isSolidBlock(mc.world, base)) return;
+                placeBlock(base, Items.OBSIDIAN);
+            }
+
+            if (!mc.world.getBlockState(feet).isAir()) return;
+            int crystalSlot = findSlot(Items.END_CRYSTAL);
+            if (crystalSlot == -1) return;
+
+            int prev = p.getInventory().selectedSlot;
+            p.getInventory().selectedSlot =crystalSlot;
+
+            Vec3d hit = new Vec3d(base.getX() + 0.5, base.getY() + 1.0, base.getZ() + 0.5);
+            mc.getNetworkHandler().sendPacket(new PlayerInteractBlockC2SPacket(
+                Hand.MAIN_HAND, new BlockHitResult(hit, Direction.UP, base, false), 0));
+            p.swingHand(Hand.MAIN_HAND);
+
+            pendingCrystal = feet;
+            p.getInventory().selectedSlot = prev;
+        }
+
+        static void placeBlock(BlockPos pos, net.minecraft.item.Item item) {
+            int slot = findSlot(item);
+            if (slot == -1) return;
+            ClientPlayerEntity p = mc.player;
+            int prev = p.getInventory().selectedSlot;
+            p.getInventory().selectedSlot = slot;
+
+            BlockPos support = pos.down();
+            Vec3d hit = new Vec3d(support.getX() + 0.5, support.getY() + 1.0, support.getZ() + 0.5);
+            mc.getNetworkHandler().sendPacket(new PlayerInteractBlockC2SPacket(
+                Hand.MAIN_HAND, new BlockHitResult(hit, Direction.UP, support, false), 0));
+            p.swingHand(Hand.MAIN_HAND);
+
+            p.getInventory().selectedSlot = prev;
+        }
+
+        static int findSlot(net.minecraft.item.Item item) {
+            for (int i = 0; i < 9; i++)
+                if (mc.player.getInventory().getStack(i).getItem() == item) return i;
+            return -1;
+        }
+    }
+
+    static void lookHit() {
+        ClientPlayerEntity p = mc.player;
+        Vec3d eye = p.getEyePos();
+        Vec3d look = p.getRotationVec(1.0f);
+        Vec3d end = eye.add(look.multiply(hitRange));
+
+        PlayerEntity target = null;
+        double bestDist = Double.MAX_VALUE;
+
+        for (PlayerEntity other : mc.world.getPlayers()) {
+            if (other == p || !other.isAlive()) continue;
+            if (friends.contains(other.getName().getString())) continue;
+            if (other.distanceTo(p) > hitRange) continue;
+
+            Box box = other.getBoundingBox().expand(0.1);
+            if (rayIntersectsBox(eye, end, box)) {
+                double d = other.distanceTo(p);
+                if (d < bestDist) {
+                    bestDist = d;
+                    target = other;
+                }
+            }
+        }
+
+        if (target != null) {
+            p.swingHand(Hand.MAIN_HAND);
+            mc.getNetworkHandler().sendPacket(
+                PlayerInteractEntityC2SPacket.attack(target, p.isSneaking()));
+        }
+    }
+
+    static boolean rayIntersectsBox(Vec3d start, Vec3d end, Box box) {
+        Vec3d dir = end.subtract(start);
+        double tmin = 0.0, tmax = 1.0;
+
+        double[] o = {start.x, start.y, start.z};
+        double[] d = {dir.x, dir.y, dir.z};
+        double[] min = {box.minX, box.minY, box.minZ};
+        double[] max = {box.maxX, box.maxY, box.maxZ};
+
+        for (int i = 0; i < 3; i++) {
+            if (Math.abs(d[i]) < 1e-8) {
+                if (o[i] < min[i] || o[i] > max[i]) return false;
+            } else {
+                double t1 = (min[i] - o[i]) / d[i];
+                double t2 = (max[i] - o[i]) / d[i];
+                if (t1 > t2) { double tmp = t1; t1 = t2; t2 = tmp; }
+                tmin = Math.max(tmin, t1);
+                tmax = Math.min(tmax, t2);
+                if (tmin > tmax) return false;
+            }
+        }
+        return true;
+    }
+
+    static class ESP {
+        static void render(net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext ctx) {
+            if (!esp || mc.player == null || mc.world == null) return;
+            MatrixStack m = ctx.matrixStack();
+            Vec3d cam = ctx.camera().getPos();
+            var vcp = mc.getBufferBuilders().getEntityVertexConsumers();
+            var vc = vcp.getBuffer(RenderLayer.getLines());
+            var pose = m.peek().getPositionMatrix();
+
+            for (Entity e : mc.world.getEntities()) {
+                if (!(e instanceof PlayerEntity) || e == mc.player) continue;
+                Box b = e.getBoundingBox().offset(-cam.x, -cam.y, -cam.z);
+                float x0=(float)b.minX, y0=(float)b.minY, z0=(float)b.minZ;
+                float x1=(float)b.maxX, y1=(float)b.maxY, z1=(float)b.maxZ;
+                float[][] ed = {
+                    {x0,y0,z0,x1,y0,z0},{x1,y0,z0,x1,y0,z1},{x1,y0,z1,x0,y0,z1},{x0,y0,z1,x0,y0,z0},
+                    {x0,y1,z0,x1,y1,z0},{x1,y1,z0,x1,y1,z1},{x1,y1,z1,x0,y1,z1},{x0,y1,z1,x0,y1,z0},
+                    {x0,y0,z0,x0,y1,z0},{x1,y0,z0,x1,y1,z0},{x1,y0,z1,x1,y1,z1},{x0,y0,z1,x0,y1,z1}
+                };
+                for (float[] a : ed) {
+                    vc.vertex(pose, a[0],a[1],a[2]).color(1f,1f,1f,1f).normal(0,1,0);
+                    vc.vertex(pose, a[3],a[4],a[5]).color(1f,1f,1f,1f).normal(0,1,0);
+                }
+            }
+            vcp.draw();
+        }
+    }
+}
